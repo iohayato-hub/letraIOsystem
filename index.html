@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>メルカドバッグ 月次在庫配分・注残管理</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div>
+        <h1>メルカドバッグ 月次在庫配分・注残管理</h1>
+        <p class="subtitle">既存3タブ読取専用 / 配分履歴・予算設定連携</p>
+      </div>
+      <div class="conn-box">
+        <input id="gasUrlInput" type="url" placeholder="GAS Web App URL (https://script.google.com/macros/s/.../exec)" />
+        <input id="apiTokenInput" type="password" placeholder="APIトークン（任意）" />
+        <button id="connectBtn" class="btn btn-primary">接続・読込</button>
+      </div>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="dashboard">1. 統合ダッシュボード</button>
+      <button class="tab" data-tab="simulation">2. 月次配分シミュレーション</button>
+      <button class="tab" data-tab="history">3. 配分履歴・ロールバック</button>
+    </nav>
+  </header>
+
+  <main class="container">
+    <div id="statusBanner" class="banner hidden"></div>
+
+    <!-- 1. 統合ダッシュボード -->
+    <section id="tab-dashboard" class="tab-panel active">
+      <div class="toolbar">
+        <input id="searchInput" type="search" placeholder="商品コード・商品名で検索..." />
+        <label class="checkbox-inline">
+          <input id="onlyMinusFilter" type="checkbox" />
+          過剰納品（マイナス残）のみ
+        </label>
+        <div id="summaryCards" class="summary-cards"></div>
+      </div>
+
+      <div class="table-wrap">
+        <table id="dashboardTable">
+          <thead>
+            <tr>
+              <th>商品コード</th>
+              <th>商品名</th>
+              <th>メキシコ発注計 / 納品済 / 残</th>
+              <th>卸受注計 / 納品計 / 残</th>
+              <th>累計予備</th>
+              <th>要望数 (催事/WEB/委託)</th>
+              <th>累計配分 (前/催/W/委/後)</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 2. 月次配分シミュレーション -->
+    <section id="tab-simulation" class="tab-panel">
+      <div class="sim-controls card">
+        <div class="form-row">
+          <label>
+            対象月 (YYYY-MM)
+            <input id="targetMonthInput" type="month" />
+          </label>
+          <label>
+            全量按分モード
+            <select id="allocationModeSelect">
+              <option value="full">全量按分（要望0時は予算比率）</option>
+              <option value="capped">要望数上限あり（残余は後半卸へ）</option>
+            </select>
+          </label>
+          <label>
+            CSV出力文字コード
+            <select id="exportEncodingSelect">
+              <option value="utf8">BOM付きUTF-8</option>
+              <option value="sjis">Shift_JIS（主要文字対応）</option>
+            </select>
+          </label>
+        </div>
+
+        <div id="dropZone" class="drop-zone">
+          <p>アラジンオフィス仕入CSV（<strong>Shift_JIS</strong>）をドラッグ＆ドロップ、またはクリックして選択</p>
+          <input id="csvFileInput" type="file" accept=".csv,text/csv" hidden />
+        </div>
+
+        <div id="mappingBox" class="mapping-box hidden">
+          <h3>CSV列名マッピング</h3>
+          <div class="form-row">
+            <label>商品コード列 <select id="colSkuSelect"></select></label>
+            <label>入荷数列 <select id="colQtySelect"></select></label>
+            <button id="recalcBtn" class="btn btn-secondary">再計算</button>
+          </div>
+        </div>
+
+        <div id="warningBox" class="warning-box hidden"></div>
+      </div>
+
+      <div class="action-bar">
+        <div id="invariantStatus" class="invariant-badge">未取込</div>
+        <div class="btn-group">
+          <button id="exportCsvBtn" class="btn btn-secondary" disabled>アラジン戻し用CSV出力</button>
+          <button id="commitBtn" class="btn btn-primary" disabled>配分を確定して保存</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table id="simTable">
+          <thead>
+            <tr>
+              <th>商品コード</th>
+              <th>商品名</th>
+              <th>入荷数</th>
+              <th>①予備</th>
+              <th>②卸前半</th>
+              <th>③催事</th>
+              <th>③WEB</th>
+              <th>③委託</th>
+              <th>④卸後半</th>
+              <th>合計 / 検証</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 3. 配分履歴・ロールバック -->
+    <section id="tab-history" class="tab-panel">
+      <div class="action-bar">
+        <div><strong>確定済みバッチ一覧</strong></div>
+        <button id="rollbackBtn" class="btn btn-danger">直近バッチの取消（ロールバック）</button>
+      </div>
+      <div class="table-wrap">
+        <table id="batchTable">
+          <thead>
+            <tr>
+              <th>batch_id</th>
+              <th>対象月</th>
+              <th>実行日時</th>
+              <th>対象SKU数</th>
+              <th>総配分数</th>
+              <th>予備確保計</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
