@@ -3,155 +3,298 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>メルカドバッグ 月次在庫配分・注残管理</title>
-  <link rel="stylesheet" href="style.css" />
+  <title>メルカドバッグ 月次在庫配分・注残管理システム</title>
+  <link rel="stylesheet" href="./style.css" />
+  <!-- Shift_JIS エクスポート用ライブラリ -->
+  <script src="https://unpkg.com/encoding-japanese@2.5.0/encoding.min.js" defer></script>
+  <script src="./app.js" defer></script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="topbar-inner">
+  <header class="app-header">
+    <div class="header-main">
       <div>
         <h1>メルカドバッグ 月次在庫配分・注残管理</h1>
-        <p class="subtitle">既存3タブ読取専用 / 配分履歴・予算設定連携</p>
+        <p class="subtitle">2027年受注納品シート連携 ／ アラジンオフィス仕入CSV対応</p>
       </div>
-      <div class="conn-box">
-        <input id="gasUrlInput" type="url" placeholder="GAS Web App URL (https://script.google.com/macros/s/.../exec)" />
-        <input id="apiTokenInput" type="password" placeholder="APIトークン（任意）" />
-        <button id="connectBtn" class="btn btn-primary">接続・読込</button>
+      <div class="header-actions">
+        <span id="connectionBadge" class="status-badge status-idle">未接続</span>
+        <button id="btnReloadData" class="btn btn-secondary" type="button">データ再読込</button>
+        <button id="btnOpenSettings" class="btn btn-outline" type="button">GAS接続設定</button>
       </div>
     </div>
-    <nav class="tabs" role="tablist">
-      <button class="tab active" data-tab="dashboard">1. 統合ダッシュボード</button>
-      <button class="tab" data-tab="simulation">2. 月次配分シミュレーション</button>
-      <button class="tab" data-tab="history">3. 配分履歴・ロールバック</button>
+
+    <nav class="tab-nav" role="tablist">
+      <button class="tab-btn active" data-tab="dashboard" type="button" role="tab">1. 統合ダッシュボード</button>
+      <button class="tab-btn" data-tab="simulation" type="button" role="tab">2. 月次配分シミュレーション</button>
+      <button class="tab-btn" data-tab="history" type="button" role="tab">3. 配分履歴・ロールバック</button>
     </nav>
   </header>
 
   <main class="container">
-    <div id="statusBanner" class="banner hidden"></div>
+    <!-- 通知バナー -->
+    <div id="globalAlert" class="alert hidden"></div>
 
-    <!-- 1. 統合ダッシュボード -->
+    <!-- ==================== TAB 1: 統合ダッシュボード ==================== -->
     <section id="tab-dashboard" class="tab-panel active">
-      <div class="toolbar">
-        <input id="searchInput" type="search" placeholder="商品コード・商品名で検索..." />
-        <label class="checkbox-inline">
-          <input id="onlyMinusFilter" type="checkbox" />
-          過剰納品（マイナス残）のみ
-        </label>
-        <div id="summaryCards" class="summary-cards"></div>
+      <div class="kpi-grid" id="dashboardKpis">
+        <div class="kpi-card">
+          <div class="kpi-label">登録SKU数</div>
+          <div class="kpi-value" id="kpiTotalSkus">-</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">メキシコ発注計 / Letra納品済</div>
+          <div class="kpi-value" id="kpiMexicoTotal">-</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Letra発注残</div>
+          <div class="kpi-value" id="kpiLetraRemain">-</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">卸受注残計（0下限）</div>
+          <div class="kpi-value" id="kpiWholesaleRemain">-</div>
+        </div>
+        <div class="kpi-card kpi-warn">
+          <div class="kpi-label">過剰納品（マイナス残）SKU</div>
+          <div class="kpi-value" id="kpiOverDelivered">-</div>
+        </div>
+        <div class="kpi-card kpi-accent">
+          <div class="kpi-label">累計予備確保済 SKU</div>
+          <div class="kpi-value" id="kpiReservedCount">-</div>
+        </div>
       </div>
 
-      <div class="table-wrap">
-        <table id="dashboardTable">
-          <thead>
-            <tr>
-              <th>商品コード</th>
-              <th>商品名</th>
-              <th>メキシコ発注計 / 納品済 / 残</th>
-              <th>卸受注計 / 納品計 / 残</th>
-              <th>累計予備</th>
-              <th>要望数 (催事/WEB/委託)</th>
-              <th>累計配分 (前/催/W/委/後)</th>
-            </tr>
-          </thead>
-          <tbody></tbody>
-        </table>
-      </div>
-    </section>
-
-    <!-- 2. 月次配分シミュレーション -->
-    <section id="tab-simulation" class="tab-panel">
-      <div class="sim-controls card">
-        <div class="form-row">
-          <label>
-            対象月 (YYYY-MM)
-            <input id="targetMonthInput" type="month" />
-          </label>
-          <label>
-            全量按分モード
-            <select id="allocationModeSelect">
-              <option value="full">全量按分（要望0時は予算比率）</option>
-              <option value="capped">要望数上限あり（残余は後半卸へ）</option>
+      <div class="card">
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <input
+              type="search"
+              id="dashSearchInput"
+              class="input input-search"
+              placeholder="商品コード・商品名・カタログで検索..."
+            />
+            <select id="dashFilterSelect" class="input">
+              <option value="all">すべて表示</option>
+              <option value="wholesale_remain">卸受注残あり（&gt; 0）</option>
+              <option value="over_delivered">過剰納品（マイナス残）のみ</option>
+              <option value="unreserved">予備未確保のみ</option>
+              <option value="reserved">予備確保済のみ</option>
             </select>
-          </label>
-          <label>
-            CSV出力文字コード
-            <select id="exportEncodingSelect">
-              <option value="utf8">BOM付きUTF-8</option>
-              <option value="sjis">Shift_JIS（主要文字対応）</option>
-            </select>
-          </label>
-        </div>
-
-        <div id="dropZone" class="drop-zone">
-          <p>アラジンオフィス仕入CSV（<strong>Shift_JIS</strong>）をドラッグ＆ドロップ、またはクリックして選択</p>
-          <input id="csvFileInput" type="file" accept=".csv,text/csv" hidden />
-        </div>
-
-        <div id="mappingBox" class="mapping-box hidden">
-          <h3>CSV列名マッピング</h3>
-          <div class="form-row">
-            <label>商品コード列 <select id="colSkuSelect"></select></label>
-            <label>入荷数列 <select id="colQtySelect"></select></label>
-            <button id="recalcBtn" class="btn btn-secondary">再計算</button>
+          </div>
+          <div class="toolbar-right">
+            <span id="dashCountLabel" class="muted-text">0件表示</span>
           </div>
         </div>
 
-        <div id="warningBox" class="warning-box hidden"></div>
-      </div>
-
-      <div class="action-bar">
-        <div id="invariantStatus" class="invariant-badge">未取込</div>
-        <div class="btn-group">
-          <button id="exportCsvBtn" class="btn btn-secondary" disabled>アラジン戻し用CSV出力</button>
-          <button id="commitBtn" class="btn btn-primary" disabled>配分を確定して保存</button>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>商品コード</th>
+                <th>商品名1 / 商品名2</th>
+                <th>カタログ / サイズ</th>
+                <th class="num">上代(税抜)</th>
+                <th class="num">メキシコ発注</th>
+                <th class="num">Letra納品済</th>
+                <th class="num">Letra発注残</th>
+                <th class="num">納品率</th>
+                <th class="num">卸受注計</th>
+                <th class="num">卸納品計</th>
+                <th class="num">卸受注残</th>
+                <th class="center">累計予備</th>
+                <th class="num">3部門要望数<br><small>(催事 / WEB / 委託)</small></th>
+                <th class="num">累計配分済<br><small>(卸前/催/W/委/卸後)</small></th>
+              </tr>
+            </thead>
+            <tbody id="dashboardTableBody">
+              <tr><td colspan="14" class="empty-cell">GASへ接続して「データ再読込」を実行してください。</td></tr>
+            </tbody>
+          </table>
         </div>
-      </div>
-
-      <div class="table-wrap">
-        <table id="simTable">
-          <thead>
-            <tr>
-              <th>商品コード</th>
-              <th>商品名</th>
-              <th>入荷数</th>
-              <th>①予備</th>
-              <th>②卸前半</th>
-              <th>③催事</th>
-              <th>③WEB</th>
-              <th>③委託</th>
-              <th>④卸後半</th>
-              <th>合計 / 検証</th>
-            </tr>
-          </thead>
-          <tbody></tbody>
-        </table>
       </div>
     </section>
 
-    <!-- 3. 配分履歴・ロールバック -->
-    <section id="tab-history" class="tab-panel">
-      <div class="action-bar">
-        <div><strong>確定済みバッチ一覧</strong></div>
-        <button id="rollbackBtn" class="btn btn-danger">直近バッチの取消（ロールバック）</button>
+    <!-- ==================== TAB 2: 月次配分シミュレーション ==================== -->
+    <section id="tab-simulation" class="tab-panel">
+      <div class="sim-top-grid">
+        <!-- 左: 取込・対象月・設定 -->
+        <div class="card">
+          <h2>STEP 1. 対象月・アラジン仕入CSV取込（Shift_JIS）</h2>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label for="simTargetMonth">対象月（YYYY-MM）</label>
+              <input type="month" id="simTargetMonth" class="input" />
+            </div>
+            <div class="form-group">
+              <label for="simAllocationMode">3部門按分ルール（ステップ③）</label>
+              <select id="simAllocationMode" class="input">
+                <option value="full" selected>全量按分（デフォルト：残余をすべて3部門へ配分）</option>
+                <option value="cap_demand">要望数上限（累計要望数を上限とし残余を後半卸へ）</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="checkbox-row">
+            <label class="checkbox-label">
+              <input type="checkbox" id="simCapWholesaleByRemain" checked />
+              卸引当（前半・後半）を「卸管理J列の受注残数」で上限制限する
+            </label>
+          </div>
+
+          <div id="csvDropZone" class="drop-zone" tabindex="0">
+            <input type="file" id="csvFileInput" accept=".csv,text/csv" hidden />
+            <div class="drop-zone-icon">CSV</div>
+            <p class="drop-zone-title">アラジンオフィス仕入CSV（Shift_JIS）をドラッグ＆ドロップ</p>
+            <p class="drop-zone-sub">またはクリックしてファイルを選択（上部メタ行自動スキップ・先頭ゼロ保持）</p>
+          </div>
+
+          <!-- 取込サマリー -->
+          <div id="csvImportSummary" class="info-box hidden"></div>
+        </div>
+
+        <!-- 右: 列マッピング & 予算比率表示 -->
+        <div class="card">
+          <h2>STEP 2. 列マッピング・按分予算確認</h2>
+          <p class="muted-text">ヘッダ行（「商品」「仕入数」を含む行）を自動検出し、デフォルト列を選択します。</p>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label for="mapSkuCol">商品コード列</label>
+              <select id="mapSkuCol" class="input" disabled></select>
+            </div>
+            <div class="form-group">
+              <label for="mapQtyCol">入荷数列</label>
+              <select id="mapQtyCol" class="input" disabled></select>
+            </div>
+          </div>
+
+          <div class="budget-box">
+            <h3>設定_予算（要望数計＝0時の3部門按分比率）</h3>
+            <div id="budgetSummaryText" class="budget-values">未取得</div>
+          </div>
+
+          <div class="sim-actions-top">
+            <button id="btnRecalculate" class="btn btn-secondary" type="button" disabled>自動ロジックで再計算</button>
+          </div>
+        </div>
       </div>
-      <div class="table-wrap">
-        <table id="batchTable">
-          <thead>
-            <tr>
-              <th>batch_id</th>
-              <th>対象月</th>
-              <th>実行日時</th>
-              <th>対象SKU数</th>
-              <th>総配分数</th>
-              <th>予備確保計</th>
-            </tr>
-          </thead>
-          <tbody></tbody>
-        </table>
+
+      <!-- 警告: 既存マスター未登録SKU -->
+      <div id="unknownSkuWarning" class="alert alert-danger hidden">
+        <h3>警告：既存スプレッドシートに存在しない商品コードがあります（確定ロック中）</h3>
+        <p>以下の商品コードは「卸管理」等の既存タブに登録されていないため、このまま確定保存できません。マスター確認後に再取込してください。</p>
+        <ul id="unknownSkuList" class="unknown-sku-list"></ul>
+      </div>
+
+      <!-- STEP 3: プレビューテーブル & 手動調整 -->
+      <div class="card">
+        <div class="sim-header-bar">
+          <div>
+            <h2>STEP 3. 配分シミュレーション結果（手動微調整・不変条件チェック）</h2>
+            <div id="simSummaryMetrics" class="sim-metrics muted-text">CSVを取り込むと配分シミュレーションが表示されます。</div>
+          </div>
+          <div class="sim-commit-controls">
+            <div class="export-group">
+              <select id="exportEncoding" class="input input-sm" title="CSV出力文字コード">
+                <option value="sjis" selected>Shift_JIS</option>
+                <option value="utf8bom">UTF-8 (BOM付)</option>
+              </select>
+              <button id="btnExportCsv" class="btn btn-secondary" type="button" disabled>アラジン戻し用CSV出力</button>
+            </div>
+            <button id="btnCommitAllocation" class="btn btn-primary" type="button" disabled>配分を確定して保存</button>
+          </div>
+        </div>
+
+        <div id="simLockReason" class="lock-reason hidden"></div>
+
+        <div class="table-wrap">
+          <table class="data-table sim-table">
+            <thead>
+              <tr>
+                <th>商品コード</th>
+                <th>商品名</th>
+                <th class="num">入荷数</th>
+                <th class="center">累計予備</th>
+                <th class="num">卸残 / 状態</th>
+                <th class="num">① 予備確保</th>
+                <th class="num">② 卸(前半)</th>
+                <th class="num">③ 自社催事</th>
+                <th class="num">③ 自社WEB</th>
+                <th class="num">③ 卸委託</th>
+                <th class="num">④ 卸(後半)</th>
+                <th class="num">配分計 / 残</th>
+                <th class="center">検証</th>
+              </tr>
+            </thead>
+            <tbody id="simulationTableBody">
+              <tr><td colspan="13" class="empty-cell">アラジン仕入CSVを読み込んでください。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: 配分履歴・ロールバック ==================== -->
+    <section id="tab-history" class="tab-panel">
+      <div class="card">
+        <div class="history-header-bar">
+          <div>
+            <h2>確定済み配分バッチ履歴</h2>
+            <p class="muted-text">「配分履歴」タブのバッチ別集計です。誤確定時は直近バッチを一括削除（ロールバック）できます。</p>
+          </div>
+          <button id="btnRollbackLatest" class="btn btn-danger" type="button" disabled>直近バッチの取消（ロールバック）</button>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>batch_id</th>
+                <th>対象月</th>
+                <th>実行日時</th>
+                <th class="num">対象SKU数</th>
+                <th class="num">総入荷数</th>
+                <th class="num">予備確保</th>
+                <th class="num">卸(前半)</th>
+                <th class="num">自社催事</th>
+                <th class="num">自社WEB</th>
+                <th class="num">卸委託</th>
+                <th class="num">卸(後半)</th>
+                <th class="num">総配分数</th>
+              </tr>
+            </thead>
+            <tbody id="historyTableBody">
+              <tr><td colspan="12" class="empty-cell">履歴データがありません。</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </section>
   </main>
 
-  <script src="app.js"></script>
+  <!-- GAS接続設定モーダル -->
+  <div id="settingsModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop"></div>
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2>GAS Webアプリ接続設定</h2>
+        <button id="btnCloseSettings" class="btn-icon" type="button" aria-label="閉じる">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label for="inputGasUrl">GAS Web App URL（`/exec` で終わるURL）</label>
+          <input type="url" id="inputGasUrl" class="input" placeholder="https://script.google.com/macros/s/xxxxx/exec" />
+        </div>
+        <div class="form-group">
+          <label for="inputApiToken">簡易APIトークン（設定_予算で空欄の場合は空欄）</label>
+          <input type="password" id="inputApiToken" class="input" placeholder="任意のトークン" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btnCancelSettings" class="btn btn-outline" type="button">キャンセル</button>
+        <button id="btnSaveSettings" class="btn btn-primary" type="button">保存して接続テスト</button>
+      </div>
+    </div>
+  </div>
 </body>
 </html>
