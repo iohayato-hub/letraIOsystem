@@ -1,509 +1,1088 @@
-(() => {
-  const STORAGE_KEY_URL = 'mercado_gas_url_v1';
-  const STORAGE_KEY_TOKEN = 'mercado_api_token_v1';
+/**
+ * メルカドバッグ 月次在庫配分・注残管理システム (app.js)
+ * Vanilla JS / GitHub Pages対応 / GAS Web App通信 (Content-Type: text/plain)
+ */
 
-  const state = {
-    initialData: null,
-    csvHeaders: [],
-    csvRows: [],
-    simItems: [],
-    unknownSkus: [],
-    invariantOk: false
-  };
+// 運用時にデフォルトURLを埋め込む場合はここに指定可能
+const DEFAULT_GAS_URL = '';
 
-  const els = {
-    gasUrlInput: document.getElementById('gasUrlInput'),
-    apiTokenInput: document.getElementById('apiTokenInput'),
-    connectBtn: document.getElementById('connectBtn'),
-    statusBanner: document.getElementById('statusBanner'),
-    searchInput: document.getElementById('searchInput'),
-    onlyMinusFilter: document.getElementById('onlyMinusFilter'),
-    summaryCards: document.getElementById('summaryCards'),
-    dashboardTbody: document.querySelector('#dashboardTable tbody'),
-    targetMonthInput: document.getElementById('targetMonthInput'),
-    allocationModeSelect: document.getElementById('allocationModeSelect'),
-    exportEncodingSelect: document.getElementById('exportEncodingSelect'),
-    dropZone: document.getElementById('dropZone'),
-    csvFileInput: document.getElementById('csvFileInput'),
-    mappingBox: document.getElementById('mappingBox'),
-    colSkuSelect: document.getElementById('colSkuSelect'),
-    colQtySelect: document.getElementById('colQtySelect'),
-    recalcBtn: document.getElementById('recalcBtn'),
-    warningBox: document.getElementById('warningBox'),
-    invariantStatus: document.getElementById('invariantStatus'),
-    exportCsvBtn: document.getElementById('exportCsvBtn'),
-    commitBtn: document.getElementById('commitBtn'),
-    simTbody: document.querySelector('#simTable tbody'),
-    batchTbody: document.querySelector('#batchTable tbody'),
-    rollbackBtn: document.getElementById('rollbackBtn')
-  };
+const STORAGE_KEYS = {
+  GAS_URL: 'mercado_gas_web_app_url',
+  API_TOKEN: 'mercado_gas_api_token',
+};
 
-  function init() {
-    els.gasUrlInput.value = localStorage.getItem(STORAGE_KEY_URL) || '';
-    els.apiTokenInput.value = localStorage.getItem(STORAGE_KEY_TOKEN) || '';
+const appState = {
+  gasUrl: localStorage.getItem(STORAGE_KEYS.GAS_URL) || DEFAULT_GAS_URL,
+  apiToken: localStorage.getItem(STORAGE_KEYS.API_TOKEN) || '',
 
-    const now = new Date();
-    const ym = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-    els.targetMonthInput.value = ym;
+  // サーバー取得データ
+  skus: [],
+  skuMap: new Map(),
+  budgets: { event: 0, web: 0, consignment: 0 },
+  batches: [],
 
-    bindEvents();
-    if (els.gasUrlInput.value.trim()) {
-      loadInitialData();
-    }
+  // CSV取込状態
+  csvParsed: null, // { headerRowNumber, headers, dataRows, defaultProductColIndex, defaultQtyColIndex }
+  csvSummary: null, // { headerRowNumber, detailRowCount, skuCount, totalQuantity }
+  currentBatchId: null,
+  isCommittedCurrentBatch: false,
+
+  // シミュレーション結果
+  simRows: [],
+  unknownSkus: [],
+};
+
+document.addEventListener('DOMContentLoaded', () => {
+  initTabs();
+  initSettingsModal();
+  initDashboardControls();
+  initSimulationControls();
+  initHistoryControls();
+
+  // デフォルト対象月を当月にセット
+  const now = new Date();
+  const ym = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  document.getElementById('simTargetMonth').value = ym;
+
+  if (appState.gasUrl) {
+    loadInitialData();
+  } else {
+    openSettingsModal();
+    showGlobalAlert('GAS Web App のURLを設定してください。', 'info');
+  }
+});
+
+/* ==================== タブ切替 ==================== */
+
+function initTabs() {
+  const buttons = document.querySelectorAll('.tab-btn');
+  buttons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      buttons.forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
+      btn.classList.add('active');
+      document.getElementById(`tab-${btn.dataset.tab}`).classList.add('active');
+    });
+  });
+}
+
+/* ==================== GAS 通信 ==================== */
+
+async function callGasApi(action, payload = {}) {
+  if (!appState.gasUrl) {
+    throw new Error('GAS Web App URLが設定されていません。右上の「GAS接続設定」から設定してください。');
   }
 
-  function bindEvents() {
-    document.querySelectorAll('.tab').forEach(btn => {
-      btn.addEventListener('click', () => {
-        document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
-        document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
-        btn.classList.add('active');
-        document.getElementById(`tab-${btn.dataset.tab}`).classList.add('active');
-      });
-    });
+  const body = {
+    action,
+    token: appState.apiToken || '',
+    ...payload,
+  };
 
-    els.connectBtn.addEventListener('click', () => {
-      localStorage.setItem(STORAGE_KEY_URL, els.gasUrlInput.value.trim());
-      localStorage.setItem(STORAGE_KEY_TOKEN, els.apiTokenInput.value.trim());
-      loadInitialData();
-    });
+  // プリフライト(OPTIONS)回避のため text/plain でJSON文字列を送信
+  const response = await fetch(appState.gasUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain' },
+    body: JSON.stringify(body),
+  });
 
-    els.searchInput.addEventListener('input', renderDashboard);
-    els.onlyMinusFilter.addEventListener('change', renderDashboard);
+  if (!response.ok) {
+    throw new Error(`HTTPエラー: ${response.status} ${response.statusText}`);
+  }
 
-    els.dropZone.addEventListener('click', () => els.csvFileInput.click());
-    els.dropZone.addEventListener('dragover', e => { e.preventDefault(); els.dropZone.classList.add('dragover'); });
-    els.dropZone.addEventListener('dragleave', () => els.dropZone.classList.remove('dragover'));
-    els.dropZone.addEventListener('drop', e => {
+  const json = await response.json();
+  if (!json || json.ok === false) {
+    throw new Error((json && json.error) || 'GAS APIからエラーが返されました。');
+  }
+  return json;
+}
+
+async function loadInitialData() {
+  setConnectionStatus('loading', '読込中...');
+  try {
+    const data = await callGasApi('getInitialData');
+    appState.skus = data.skus || [];
+    appState.skuMap = new Map(appState.skus.map((s) => [s.sku_code, s]));
+    appState.budgets = data.budgets || { event: 0, web: 0, consignment: 0 };
+    appState.batches = data.batches || [];
+
+    setConnectionStatus('ok', `接続済 (${data.fetched_at || ''})`);
+    renderBudgetSummary();
+    renderDashboard();
+    renderHistoryTable();
+
+    // CSVが既に読み込まれていれば最新マスターで再計算
+    if (appState.csvParsed) {
+      runAggregationAndSimulation();
+    }
+  } catch (err) {
+    setConnectionStatus('err', '接続エラー');
+    showGlobalAlert(`データ取得失敗: ${err.message}`, 'danger');
+  }
+}
+
+function setConnectionStatus(type, text) {
+  const badge = document.getElementById('connectionBadge');
+  badge.className = 'status-badge';
+  if (type === 'loading') badge.classList.add('status-loading');
+  else if (type === 'ok') badge.classList.add('status-ok');
+  else if (type === 'err') badge.classList.add('status-err');
+  else badge.classList.add('status-idle');
+  badge.textContent = text;
+}
+
+/* ==================== 設定モーダル ==================== */
+
+function initSettingsModal() {
+  const modal = document.getElementById('settingsModal');
+  const openBtn = document.getElementById('btnOpenSettings');
+  const closeBtn = document.getElementById('btnCloseSettings');
+  const cancelBtn = document.getElementById('btnCancelSettings');
+  const saveBtn = document.getElementById('btnSaveSettings');
+
+  openBtn.addEventListener('click', openSettingsModal);
+  closeBtn.addEventListener('click', closeSettingsModal);
+  cancelBtn.addEventListener('click', closeSettingsModal);
+  modal.querySelector('.modal-backdrop').addEventListener('click', closeSettingsModal);
+
+  document.getElementById('btnReloadData').addEventListener('click', loadInitialData);
+
+  saveBtn.addEventListener('click', async () => {
+    const url = document.getElementById('inputGasUrl').value.trim();
+    const token = document.getElementById('inputApiToken').value.trim();
+    if (!url) {
+      alert('GAS Web App URLを入力してください。');
+      return;
+    }
+    appState.gasUrl = url;
+    appState.apiToken = token;
+    localStorage.setItem(STORAGE_KEYS.GAS_URL, url);
+    localStorage.setItem(STORAGE_KEYS.API_TOKEN, token);
+
+    closeSettingsModal();
+    clearGlobalAlert();
+    await loadInitialData();
+  });
+}
+
+function openSettingsModal() {
+  document.getElementById('inputGasUrl').value = appState.gasUrl;
+  document.getElementById('inputApiToken').value = appState.apiToken;
+  document.getElementById('settingsModal').classList.remove('hidden');
+}
+
+function closeSettingsModal() {
+  document.getElementById('settingsModal').classList.add('hidden');
+}
+
+/* ==================== TAB 1: 統合ダッシュボード ==================== */
+
+function initDashboardControls() {
+  document.getElementById('dashSearchInput').addEventListener('input', renderDashboard);
+  document.getElementById('dashFilterSelect').addEventListener('change', renderDashboard);
+}
+
+function renderDashboard() {
+  const skus = appState.skus;
+  const search = document.getElementById('dashSearchInput').value.trim().toLowerCase();
+  const filter = document.getElementById('dashFilterSelect').value;
+
+  // KPI集計
+  let mexicoTotal = 0;
+  let letraDelivered = 0;
+  let letraRemain = 0;
+  let wholesaleRemain = 0;
+  let overDeliveredCount = 0;
+  let reservedCount = 0;
+
+  for (const s of skus) {
+    mexicoTotal += s.mexico_order_total;
+    letraDelivered += s.letra_delivered_total;
+    letraRemain += s.letra_order_remain;
+    wholesaleRemain += s.wholesale_remain;
+    if (s.is_over_delivered) overDeliveredCount++;
+    if (s.cum_reserve > 0) reservedCount++;
+  }
+
+  document.getElementById('kpiTotalSkus').textContent = `${skus.length.toLocaleString()} SKU`;
+  document.getElementById('kpiMexicoTotal').textContent = `${mexicoTotal.toLocaleString()} / ${letraDelivered.toLocaleString()}`;
+  document.getElementById('kpiLetraRemain').textContent = letraRemain.toLocaleString();
+  document.getElementById('kpiWholesaleRemain').textContent = wholesaleRemain.toLocaleString();
+  document.getElementById('kpiOverDelivered').textContent = `${overDeliveredCount.toLocaleString()} 件`;
+  document.getElementById('kpiReservedCount').textContent = `${reservedCount.toLocaleString()} 件`;
+
+  const filtered = skus.filter((s) => {
+    if (search) {
+      const hay = `${s.sku_code} ${s.name1} ${s.name2} ${s.catalog}`.toLowerCase();
+      if (!hay.includes(search)) return false;
+    }
+    if (filter === 'wholesale_remain' && s.wholesale_remain <= 0) return false;
+    if (filter === 'over_delivered' && !s.is_over_delivered) return false;
+    if (filter === 'unreserved' && s.cum_reserve > 0) return false;
+    if (filter === 'reserved' && s.cum_reserve <= 0) return false;
+    return true;
+  });
+
+  document.getElementById('dashCountLabel').textContent = `${filtered.length} / ${skus.length} 件表示`;
+  const tbody = document.getElementById('dashboardTableBody');
+
+  if (filtered.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="14" class="empty-cell">該当する商品がありません。</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = filtered
+    .map((s) => {
+      const remainCell = s.is_over_delivered
+        ? `0 <span class="badge badge-warn" title="実シート値: ${s.wholesale_remain_raw}">過剰納品(マイナス残: ${s.wholesale_remain_raw})</span>`
+        : s.wholesale_remain.toLocaleString();
+
+      const reserveBadge = s.cum_reserve > 0
+        ? `<span class="badge badge-ok">済 (${s.cum_reserve})</span>`
+        : `<span class="badge badge-muted">未 (0)</span>`;
+
+      const dueTitle = s.dated_columns && s.dated_columns.length > 0
+        ? s.dated_columns.map((d) => `${d.header}: ${d.qty}`).join(' / ')
+        : '日付別列データなし';
+
+      return `
+        <tr>
+          <td class="sku-code">${escapeHtml(s.sku_code)}</td>
+          <td>
+            <div>${escapeHtml(s.name1)}</div>
+            <div class="muted-text">${escapeHtml(s.name2)}</div>
+          </td>
+          <td>
+            <div>${escapeHtml(s.catalog)}</div>
+            <div class="muted-text">${escapeHtml(s.size_category)}</div>
+          </td>
+          <td class="num">${s.retail_price ? '¥' + s.retail_price.toLocaleString() : '-'}</td>
+          <td class="num">${s.mexico_order_total.toLocaleString()}</td>
+          <td class="num">${s.letra_delivered_total.toLocaleString()}</td>
+          <td class="num">${s.letra_order_remain.toLocaleString()}</td>
+          <td class="num">${escapeHtml(s.delivery_rate_display)}</td>
+          <td class="num" title="${escapeHtml(dueTitle)}">${s.wholesale_order_total.toLocaleString()}</td>
+          <td class="num">${s.wholesale_delivered_total.toLocaleString()}</td>
+          <td class="num">${remainCell}</td>
+          <td class="center">${reserveBadge}</td>
+          <td class="num">${s.event_demand} / ${s.web_demand} / ${s.consignment_demand}</td>
+          <td class="num">${s.cum_wholesale_first} / ${s.cum_event} / ${s.cum_web} / ${s.cum_consignment} / ${s.cum_wholesale_second}</td>
+        </tr>
+      `;
+    })
+    .join('');
+}
+
+/* ==================== TAB 2: CSV取込 & 配分シミュレーション ==================== */
+
+function initSimulationControls() {
+  const dropZone = document.getElementById('csvDropZone');
+  const fileInput = document.getElementById('csvFileInput');
+  const mapSkuCol = document.getElementById('mapSkuCol');
+  const mapQtyCol = document.getElementById('mapQtyCol');
+  const modeSelect = document.getElementById('simAllocationMode');
+  const capRemainCheck = document.getElementById('simCapWholesaleByRemain');
+
+  dropZone.addEventListener('click', () => fileInput.click());
+  dropZone.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
-      els.dropZone.classList.remove('dragover');
-      if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-        handleCsvFile(e.dataTransfer.files[0]);
-      }
-    });
-    els.csvFileInput.addEventListener('change', e => {
-      if (e.target.files && e.target.files[0]) {
-        handleCsvFile(e.target.files[0]);
-      }
-    });
-
-    els.recalcBtn.addEventListener('click', runSimulation);
-    els.allocationModeSelect.addEventListener('change', runSimulation);
-    els.commitBtn.addEventListener('click', commitAllocation);
-    els.exportCsvBtn.addEventListener('click', exportResultCsv);
-    els.rollbackBtn.addEventListener('click', rollbackLatestBatch);
-  }
-
-  function showBanner(msg, type = 'info') {
-    els.statusBanner.textContent = msg;
-    els.statusBanner.className = `banner ${type}`;
-  }
-
-  function getApiConfig() {
-    const url = els.gasUrlInput.value.trim();
-    const token = els.apiTokenInput.value.trim();
-    if (!url) throw new Error('GAS Web App URL を入力してください。');
-    return { url, token };
-  }
-
-  async function postGas(action, payload = {}) {
-    const { url, token } = getApiConfig();
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain' },
-      body: JSON.stringify({ action, token, ...payload })
-    });
-    if (!res.ok) throw new Error(`HTTPエラー: ${res.status}`);
-    const json = await res.json();
-    if (!json.ok) throw new Error(json.error || 'GAS処理エラー');
-    return json.data;
-  }
-
-  async function loadInitialData() {
-    try {
-      showBanner('スプレッドシートからデータを取得中...', 'info');
-      const data = await postGas('getInitialData');
-      state.initialData = data;
-      renderDashboard();
-      renderBatches();
-      if (state.csvRows.length > 0) runSimulation();
-      showBanner(`読込完了：SKU ${data.skus.length}件 / バッチ ${data.batches.length}件`, 'ok');
-    } catch (err) {
-      showBanner(`読込失敗：${err.message}`, 'err');
+      fileInput.click();
     }
-  }
+  });
 
-  function renderDashboard() {
-    if (!state.initialData) return;
-    const q = els.searchInput.value.trim().toLowerCase();
-    const onlyMinus = els.onlyMinusFilter.checked;
-    const skus = state.initialData.skus;
+  dropZone.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    dropZone.classList.add('drag-over');
+  });
+  dropZone.addEventListener('dragleave', () => dropZone.classList.remove('drag-over'));
+  dropZone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dropZone.classList.remove('drag-over');
+    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+      handleCsvFileSelected(e.dataTransfer.files[0]);
+    }
+  });
 
-    let minusCount = 0;
-    let reservedSkuCount = 0;
+  fileInput.addEventListener('change', (e) => {
+    if (e.target.files && e.target.files[0]) {
+      handleCsvFileSelected(e.target.files[0]);
+    }
+    e.target.value = '';
+  });
 
-    const filtered = skus.filter(s => {
-      if (s.wholesale_remain_raw < 0) minusCount++;
-      if (s.cum_reserve_qty >= 1) reservedSkuCount++;
-      if (onlyMinus && !(s.wholesale_remain_raw < 0)) return false;
-      if (!q) return true;
-      return s.sku_code.toLowerCase().includes(q) ||
-        s.name1.toLowerCase().includes(q) ||
-        s.name2.toLowerCase().includes(q);
-    });
+  // 列マッピングや計算オプション変更時に再集計・再計算
+  mapSkuCol.addEventListener('change', () => {
+    generateNewBatchId();
+    runAggregationAndSimulation();
+  });
+  mapQtyCol.addEventListener('change', () => {
+    generateNewBatchId();
+    runAggregationAndSimulation();
+  });
+  modeSelect.addEventListener('change', runAggregationAndSimulation);
+  capRemainCheck.addEventListener('change', runAggregationAndSimulation);
+  document.getElementById('btnRecalculate').addEventListener('click', runAggregationAndSimulation);
+  document.getElementById('simTargetMonth').addEventListener('change', updateCommitLockState);
 
-    els.summaryCards.innerHTML = `
-      <span class="chip">全SKU: ${skus.length}</span>
-      <span class="chip">過剰納品(マイナス残): ${minusCount}</span>
-      <span class="chip">予備確保済SKU: ${reservedSkuCount}</span>
-    `;
+  document.getElementById('btnCommitAllocation').addEventListener('click', handleCommitClick);
+  document.getElementById('btnExportCsv').addEventListener('click', handleExportReturnCsv);
+}
 
-    els.dashboardTbody.innerHTML = filtered.slice(0, 500).map(s => {
-      const isMinus = s.wholesale_remain_raw < 0;
-      const badge = isMinus ? '<span class="badge-minus">過剰納品</span>' : '';
-      const reserveFlag = s.cum_reserve_qty >= 1 ? '済(1+)' : '未(0)';
-      const cumAlloc = `${s.cum_wholesale_first_qty}/${s.cum_event_qty}/${s.cum_web_qty}/${s.cum_consignment_qty}/${s.cum_wholesale_second_qty}`;
-      return `
-        <tr>
-          <td><strong>${escapeHtml(s.sku_code)}</strong></td>
-          <td>${escapeHtml(s.name1)} ${escapeHtml(s.name2)}</td>
-          <td>${s.mexico_order_total} / ${s.letra_delivered_total} / ${s.letra_remain}</td>
-          <td>${s.wholesale_order_total} / ${s.wholesale_delivered_total} / ${s.wholesale_remain_raw}${badge}</td>
-          <td>${reserveFlag}</td>
-          <td>${s.demand_event} / ${s.demand_web} / ${s.demand_consignment}</td>
-          <td>${cumAlloc}</td>
-        </tr>
-      `;
-    }).join('');
-  }
-
-  function handleCsvFile(file) {
+/**
+ * Shift_JIS としてFileReaderで読み込み
+ */
+function readCsvAsShiftJis(file) {
+  return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onload = () => {
-      const text = String(reader.result || '');
-      const parsed = parseCsv(text);
-      if (parsed.length < 2) {
-        showBanner('CSVにデータ行がありません。', 'err');
-        return;
-      }
-      state.csvHeaders = parsed[0].map(h => String(h).trim());
-      state.csvRows = parsed.slice(1);
-
-      els.colSkuSelect.innerHTML = state.csvHeaders.map((h, i) => `<option value="${i}">${escapeHtml(h || `列${i + 1}`)}</option>`).join('');
-      els.colQtySelect.innerHTML = state.csvHeaders.map((h, i) => `<option value="${i}">${escapeHtml(h || `列${i + 1}`)}</option>`).join('');
-
-      const skuGuess = state.csvHeaders.findIndex(h => /商品コード|sku|品番/i.test(h));
-      const qtyGuess = state.csvHeaders.findIndex(h => /入荷|数量|仕入/i.test(h));
-      if (skuGuess >= 0) els.colSkuSelect.value = String(skuGuess);
-      if (qtyGuess >= 0) els.colQtySelect.value = String(qtyGuess);
-
-      els.mappingBox.classList.remove('hidden');
-      runSimulation();
-    };
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('CSVファイルの読み込みに失敗しました。'));
     reader.readAsText(file, 'Shift_JIS');
-  }
+  });
+}
 
-  function parseCsv(text) {
-    const rows = [];
-    let row = [];
-    let cur = '';
-    let inQuotes = false;
-    for (let i = 0; i < text.length; i++) {
-      const ch = text[i];
-      const next = text[i + 1];
-      if (inQuotes) {
-        if (ch === '"' && next === '"') { cur += '"'; i++; }
-        else if (ch === '"') { inQuotes = false; }
-        else { cur += ch; }
+/**
+ * RFC4180準拠 CSVパーサー
+ */
+function parseCsvRows(text) {
+  const rows = [];
+  let row = [];
+  let field = '';
+  let inQuotes = false;
+
+  const cleanText = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+
+  for (let i = 0; i < cleanText.length; i++) {
+    const ch = cleanText[i];
+    const next = cleanText[i + 1];
+
+    if (inQuotes) {
+      if (ch === '"' && next === '"') {
+        field += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
       } else {
-        if (ch === '"') { inQuotes = true; }
-        else if (ch === ',') { row.push(cur); cur = ''; }
-        else if (ch === '\n' || ch === '\r') {
-          if (ch === '\r' && next === '\n') i++;
-          row.push(cur);
-          if (row.some(c => c.trim() !== '')) rows.push(row);
-          row = [];
-          cur = '';
-        } else {
-          cur += ch;
-        }
+        field += ch;
       }
-    }
-    if (cur.length > 0 || row.length > 0) {
-      row.push(cur);
-      if (row.some(c => c.trim() !== '')) rows.push(row);
-    }
-    return rows;
-  }
-
-  function runSimulation() {
-    if (!state.initialData || state.csvRows.length === 0) return;
-
-    const skuCol = Number(els.colSkuSelect.value || 0);
-    const qtyCol = Number(els.colQtySelect.value || 1);
-    const mode = els.allocationModeSelect.value;
-
-    const skuMaster = new Map(state.initialData.skus.map(s => [s.sku_code, s]));
-    const aggIncoming = new Map();
-
-    for (const r of state.csvRows) {
-      const code = String(r[skuCol] || '').trim();
-      if (!code) continue;
-      const qty = Number(String(r[qtyCol] || '0').replace(/,/g, '').trim()) || 0;
-      aggIncoming.set(code, (aggIncoming.get(code) || 0) + qty);
-    }
-
-    const unknown = [];
-    const simItems = [];
-    const settings = state.initialData.settings || {};
-    const budgets = [
-      Math.max(0, Number(settings.event_budget || 0)),
-      Math.max(0, Number(settings.web_budget || 0)),
-      Math.max(0, Number(settings.consignment_budget || 0))
-    ];
-    const budgetSum = budgets.reduce((a, b) => a + b, 0);
-
-    for (const [code, incoming] of aggIncoming.entries()) {
-      const master = skuMaster.get(code);
-      if (!master) {
-        unknown.push({ code, incoming });
-        continue;
-      }
-
-      const incomingInt = Math.max(0, Math.floor(incoming));
-
-      // ① 予備確保（累計1個ベース）
-      const reserve_qty = master.cum_reserve_qty >= 1 ? 0 : (incomingInt >= 1 ? 1 : 0);
-      let rem = Math.max(0, incomingInt - reserve_qty);
-
-      // ② 卸受注「前半納期（2・3・4月）」優先引当（フォールバック：max(0, 受注残数)）
-      const remainRawClamped = Math.max(0, master.wholesale_remain_raw);
-      const firstRemain = Math.max(0, remainRawClamped - master.cum_wholesale_first_qty);
-      const wholesale_first_qty = Math.min(rem, firstRemain);
-      rem -= wholesale_first_qty;
-
-      let event_qty = 0;
-      let web_qty = 0;
-      let consignment_qty = 0;
-      let wholesale_second_qty = 0;
-
-      // ③ 残余を3部門で按分（端数はすべて自社催事へ）
-      if (rem > 0) {
-        const dEvent = Math.max(0, Number(master.demand_event || 0));
-        const dWeb = Math.max(0, Number(master.demand_web || 0));
-        const dCons = Math.max(0, Number(master.demand_consignment || 0));
-        const dSum = dEvent + dWeb + dCons;
-
-        let ratios;
-        if (dSum > 0) {
-          ratios = [dEvent / dSum, dWeb / dSum, dCons / dSum];
-        } else if (budgetSum > 0) {
-          ratios = [budgets[0] / budgetSum, budgets[1] / budgetSum, budgets[2] / budgetSum];
-        } else {
-          ratios = [1 / 3, 1 / 3, 1 / 3];
-        }
-
-        if (mode === 'capped' && dSum > 0) {
-          const capE = Math.max(0, dEvent - master.cum_event_qty);
-          const capW = Math.max(0, dWeb - master.cum_web_qty);
-          const capC = Math.max(0, dCons - master.cum_consignment_qty);
-          event_qty = Math.min(rem, Math.floor(rem * ratios[0]), capE);
-          web_qty = Math.min(rem - event_qty, Math.floor(rem * ratios[1]), capW);
-          consignment_qty = Math.min(rem - event_qty - web_qty, Math.floor(rem * ratios[2]), capC);
-          const leftover = rem - (event_qty + web_qty + consignment_qty);
-          if (leftover > 0) {
-            event_qty += leftover;
-          }
-          rem = Math.max(0, incomingInt - reserve_qty - wholesale_first_qty - event_qty - web_qty - consignment_qty);
-        } else {
-          event_qty = Math.floor(rem * ratios[0]);
-          web_qty = Math.floor(rem * ratios[1]);
-          consignment_qty = Math.floor(rem * ratios[2]);
-          const remainder = rem - (event_qty + web_qty + consignment_qty);
-          event_qty += remainder;
-          rem = 0;
-        }
-      }
-
-      // ④ 後半納期（5・6月）引当
-      if (rem > 0) {
-        const secondRemain = Math.max(0, remainRawClamped - wholesale_first_qty - master.cum_wholesale_second_qty);
-        wholesale_second_qty = Math.min(rem, secondRemain);
-      }
-
-      simItems.push({
-        sku_code: code,
-        name: `${master.name1} ${master.name2}`.trim(),
-        is_minus_remain: master.wholesale_remain_raw < 0,
-        incoming_qty: incomingInt,
-        reserve_qty,
-        wholesale_first_qty,
-        event_qty,
-        web_qty,
-        consignment_qty,
-        wholesale_second_qty
-      });
-    }
-
-    state.unknownSkus = unknown;
-    state.simItems = simItems;
-    renderSimulation();
-  }
-
-  function renderSimulation() {
-    if (state.unknownSkus.length > 0) {
-      els.warningBox.classList.remove('hidden');
-      els.warningBox.innerHTML = `<strong>未登録商品コード（${state.unknownSkus.length}件）が存在するため確定をロックしました：</strong><br>` +
-        state.unknownSkus.map(u => `${escapeHtml(u.code)}（入荷: ${u.incoming}）`).join(', ');
     } else {
-      els.warningBox.classList.add('hidden');
-      els.warningBox.innerHTML = '';
+      if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === ',') {
+        row.push(field);
+        field = '';
+      } else if (ch === '\r' && next === '\n') {
+        row.push(field);
+        rows.push(row);
+        row = [];
+        field = '';
+        i++;
+      } else if (ch === '\n' || ch === '\r') {
+        row.push(field);
+        rows.push(row);
+        row = [];
+        field = '';
+      } else {
+        field += ch;
+      }
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+  return rows;
+}
+
+/**
+ * アラジンオフィス仕入CSV取込（上部メタ行スキップ＆「商品」「仕入数」ヘッダ自動検出）
+ */
+async function handleCsvFileSelected(file) {
+  try {
+    clearGlobalAlert();
+    const csvText = await readCsvAsShiftJis(file);
+    const rawRows = parseCsvRows(csvText);
+
+    // ヘッダ行を先頭から走査して自動検出（trim後の値に「商品」と「仕入数」の両方を含む行）
+    let headerRowIndex = -1;
+    let headers = [];
+
+    for (let i = 0; i < rawRows.length; i++) {
+      const trimmedCells = rawRows[i].map((c) => String(c ?? '').trim());
+      if (trimmedCells.includes('商品') && trimmedCells.includes('仕入数')) {
+        headerRowIndex = i;
+        headers = trimmedCells;
+        break;
+      }
     }
 
-    els.simTbody.innerHTML = state.simItems.map((it, idx) => {
-      const sum = it.reserve_qty + it.wholesale_first_qty + it.event_qty + it.web_qty + it.consignment_qty + it.wholesale_second_qty;
-      const valid = sum <= it.incoming_qty;
+    if (headerRowIndex === -1) {
+      throw new Error('ヘッダ行（「商品」と「仕入数」の両方を含む行）がCSV内に見つかりませんでした。');
+    }
+
+    const defaultProductColIndex = headers.indexOf('商品');
+    const defaultQtyColIndex = headers.indexOf('仕入数');
+
+    appState.csvParsed = {
+      fileName: file.name,
+      headerRowNumber: headerRowIndex + 1, // 1始まり表示
+      headers,
+      defaultProductColIndex,
+      defaultQtyColIndex,
+      dataRows: rawRows.slice(headerRowIndex + 1),
+    };
+
+    // 列マッピングプルダウン生成（デフォルト「商品」「仕入数」を自動選択）
+    const mapSkuCol = document.getElementById('mapSkuCol');
+    const mapQtyCol = document.getElementById('mapQtyCol');
+    const optionsHtml = headers
+      .map((name, idx) => `<option value="${idx}">${idx + 1}: ${escapeHtml(name || '(空)')}</option>`)
+      .join('');
+
+    mapSkuCol.innerHTML = optionsHtml;
+    mapQtyCol.innerHTML = optionsHtml;
+    mapSkuCol.value = String(defaultProductColIndex);
+    mapQtyCol.value = String(defaultQtyColIndex);
+    mapSkuCol.disabled = false;
+    mapQtyCol.disabled = false;
+    document.getElementById('btnRecalculate').disabled = false;
+
+    generateNewBatchId();
+    runAggregationAndSimulation();
+  } catch (err) {
+    showGlobalAlert(`CSV取込エラー: ${err.message}`, 'danger');
+  }
+}
+
+function generateNewBatchId() {
+  const ym = (document.getElementById('simTargetMonth').value || '0000-00').replace('-', '');
+  const now = new Date();
+  const ts =
+    `${now.getFullYear()}` +
+    `${String(now.getMonth() + 1).padStart(2, '0')}` +
+    `${String(now.getDate()).padStart(2, '0')}` +
+    `${String(now.getHours()).padStart(2, '0')}` +
+    `${String(now.getMinutes()).padStart(2, '0')}` +
+    `${String(now.getSeconds()).padStart(2, '0')}`;
+  const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
+  appState.currentBatchId = `BATCH_${ym}_${ts}_${rand}`;
+  appState.isCommittedCurrentBatch = false;
+}
+
+/**
+ * CSV明細の合算（空行・合計行スキップ）と4ステップ配分計算を実行
+ */
+function runAggregationAndSimulation() {
+  if (!appState.csvParsed) return;
+
+  const productColIdx = Number(document.getElementById('mapSkuCol').value);
+  const qtyColIdx = Number(document.getElementById('mapQtyCol').value);
+
+  const skuQtyMap = new Map(); // 商品コード(文字列・先頭ゼロ保持) -> 合算入荷数
+  let detailRowCount = 0;
+  let totalQuantity = 0;
+
+  for (const row of appState.csvParsed.dataRows) {
+    // 完全に空の行をスキップ
+    if (row.every((c) => String(c ?? '').trim() === '')) continue;
+
+    // 商品コード：trim・文字列固定・先頭ゼロ保持
+    const skuCode = String(row[productColIdx] ?? '').trim();
+
+    // 空行や合計行（「商品」が空の行）は自動スキップ
+    if (skuCode === '') continue;
+
+    const rawQty = String(row[qtyColIdx] ?? '').replace(/,/g, '').trim();
+    const parsedQty = rawQty === '' ? 0 : Number(rawQty);
+    const validQty = Number.isFinite(parsedQty) ? Math.round(parsedQty) : 0;
+
+    detailRowCount++;
+    totalQuantity += validQty;
+    skuQtyMap.set(skuCode, (skuQtyMap.get(skuCode) ?? 0) + validQty);
+  }
+
+  appState.csvSummary = {
+    headerRowNumber: appState.csvParsed.headerRowNumber,
+    detailRowCount,
+    skuCount: skuQtyMap.size,
+    totalQuantity,
+  };
+
+  // 取込サマリー表示
+  const summaryEl = document.getElementById('csvImportSummary');
+  summaryEl.classList.remove('hidden');
+  summaryEl.innerHTML =
+    `<strong>取込結果（${escapeHtml(appState.csvParsed.fileName)}）</strong>：` +
+    `検出ヘッダ行 <strong>${appState.csvSummary.headerRowNumber}行目</strong> ／ ` +
+    `取込明細行数 <strong>${appState.csvSummary.detailRowCount.toLocaleString()}行</strong> ／ ` +
+    `合算後SKU数 <strong>${appState.csvSummary.skuCount.toLocaleString()}SKU</strong> ／ ` +
+    `総入荷数 <strong>${appState.csvSummary.totalQuantity.toLocaleString()}個</strong>`;
+
+  // 既存マスター存在チェック + 4ステップ配分計算
+  const allocationMode = document.getElementById('simAllocationMode').value; // 'full' | 'cap_demand'
+  const capByRemain = document.getElementById('simCapWholesaleByRemain').checked;
+
+  const unknownSkus = [];
+  const simRows = [];
+
+  skuQtyMap.forEach((incomingQty, skuCode) => {
+    const master = appState.skuMap.get(skuCode);
+    if (!master) {
+      unknownSkus.push({ skuCode, incomingQty });
+      return;
+    }
+    const calc = calculateSkuAllocation(master, incomingQty, appState.budgets, allocationMode, capByRemain);
+    simRows.push({
+      sku_code: skuCode,
+      master,
+      incoming_qty: Math.max(0, incomingQty),
+      ...calc,
+    });
+  });
+
+  appState.unknownSkus = unknownSkus;
+  appState.simRows = simRows;
+
+  renderUnknownSkuWarning();
+  renderSimulationTable();
+}
+
+/**
+ * 4ステップ配分ロジック（SKU単位）
+ */
+function calculateSkuAllocation(master, incomingQtyRaw, budgets, allocationMode, capByRemain) {
+  const incoming = Math.max(0, incomingQtyRaw);
+  let rem = incoming;
+
+  // ステップ① 予備確保（配分履歴上の累計が0の場合のみ1個確保）
+  const reserve_qty = (master.cum_reserve === 0 && rem >= 1) ? 1 : 0;
+  rem -= reserve_qty;
+
+  // ガード：卸管理J列の受注残数がマイナスなら 0 扱い
+  const wholesaleRemainNonNeg = Math.max(0, master.wholesale_remain_raw);
+
+  // ステップ② 卸受注「前半納期（2・3・4月）」の優先引当
+  let firstDueRemain = 0;
+  let secondDueRemain = 0;
+
+  if (master.has_due_breakdown) {
+    firstDueRemain = Math.max(0, master.first_due_order - master.cum_wholesale_first);
+    secondDueRemain = Math.max(0, master.second_due_order - master.cum_wholesale_second);
+    if (capByRemain) {
+      firstDueRemain = Math.min(firstDueRemain, wholesaleRemainNonNeg);
+    }
+  } else {
+    // 前半内訳が無い場合は 卸管理J列の受注残数（0下限）をフォールバック使用
+    firstDueRemain = wholesaleRemainNonNeg;
+    secondDueRemain = 0;
+  }
+
+  const wholesale_first_qty = Math.min(rem, firstDueRemain);
+  rem -= wholesale_first_qty;
+
+  // 残余 0 なら終了
+  if (rem <= 0) {
+    return {
+      reserve_qty,
+      wholesale_first_qty,
+      event_qty: 0,
+      web_qty: 0,
+      consignment_qty: 0,
+      wholesale_second_qty: 0,
+    };
+  }
+
+  // ステップ③ 残余を「自社催事・自社WEB・卸委託」の3部門で按分
+  let event_qty = 0;
+  let web_qty = 0;
+  let consignment_qty = 0;
+
+  const dEvent = Math.max(0, master.event_demand);
+  const dWeb = Math.max(0, master.web_demand);
+  const dConsign = Math.max(0, master.consignment_demand);
+  const demandSum = dEvent + dWeb + dConsign;
+
+  if (allocationMode === 'cap_demand') {
+    // 要望数を上限とするモード（残要望ベース）
+    const capEvent = Math.max(0, dEvent - master.cum_event);
+    const capWeb = Math.max(0, dWeb - master.cum_web);
+    const capConsign = Math.max(0, dConsign - master.cum_consignment);
+    const totalCap = capEvent + capWeb + capConsign;
+
+    if (totalCap > 0) {
+      if (rem <= totalCap) {
+        event_qty = Math.floor(rem * (capEvent / totalCap));
+        web_qty = Math.floor(rem * (capWeb / totalCap));
+        consignment_qty = Math.floor(rem * (capConsign / totalCap));
+        let frac = rem - (event_qty + web_qty + consignment_qty);
+        // 催事優先で上限を超えない範囲に端数を割り当て
+        const addE = Math.min(frac, capEvent - event_qty);
+        event_qty += addE;
+        frac -= addE;
+        const addW = Math.min(frac, capWeb - web_qty);
+        web_qty += addW;
+        frac -= addW;
+        const addC = Math.min(frac, capConsign - consignment_qty);
+        consignment_qty += addC;
+      } else {
+        event_qty = capEvent;
+        web_qty = capWeb;
+        consignment_qty = capConsign;
+      }
+      rem -= (event_qty + web_qty + consignment_qty);
+    }
+  } else {
+    // デフォルト：全量按分（rem をすべて3部門へ割り当て）
+    let wEvent = dEvent;
+    let wWeb = dWeb;
+    let wConsign = dConsign;
+
+    if (demandSum === 0) {
+      // 通期要望数合計が0の場合は設定_予算の3部門比率を使用
+      wEvent = Math.max(0, budgets.event);
+      wWeb = Math.max(0, budgets.web);
+      wConsign = Math.max(0, budgets.consignment);
+    }
+
+    const wSum = wEvent + wWeb + wConsign;
+    if (wSum > 0) {
+      event_qty = Math.floor(rem * (wEvent / wSum));
+      web_qty = Math.floor(rem * (wWeb / wSum));
+      consignment_qty = Math.floor(rem * (wConsign / wSum));
+      const frac = rem - (event_qty + web_qty + consignment_qty);
+      // 端数はすべて「自社催事（event_qty）」に加算（催事寄せ）
+      event_qty += frac;
+    } else {
+      // 万一予算もすべて0の場合は催事寄せ
+      event_qty = rem;
+    }
+    rem -= (event_qty + web_qty + consignment_qty);
+  }
+
+  // ステップ④ さらに残余があれば、卸受注「後半納期（5・6月）」を引当
+  let wholesale_second_qty = 0;
+  if (rem > 0) {
+    let effSecondRemain = secondDueRemain;
+    if (capByRemain) {
+      const remainingWholesaleTotal = Math.max(0, wholesaleRemainNonNeg - wholesale_first_qty);
+      effSecondRemain = Math.min(effSecondRemain, remainingWholesaleTotal);
+    }
+    wholesale_second_qty = Math.min(rem, effSecondRemain);
+    rem -= wholesale_second_qty;
+  }
+
+  return {
+    reserve_qty,
+    wholesale_first_qty,
+    event_qty,
+    web_qty,
+    consignment_qty,
+    wholesale_second_qty,
+  };
+}
+
+function renderBudgetSummary() {
+  const { event, web, consignment } = appState.budgets;
+  const total = event + web + consignment;
+  const pct = (v) => (total > 0 ? ((v / total) * 100).toFixed(1) + '%' : '0.0%');
+
+  document.getElementById('budgetSummaryText').textContent =
+    `自社催事: ¥${event.toLocaleString()} (${pct(event)}) ／ ` +
+    `自社WEB: ¥${web.toLocaleString()} (${pct(web)}) ／ ` +
+    `卸委託: ¥${consignment.toLocaleString()} (${pct(consignment)})`;
+}
+
+function renderUnknownSkuWarning() {
+  const box = document.getElementById('unknownSkuWarning');
+  const list = document.getElementById('unknownSkuList');
+  if (appState.unknownSkus.length === 0) {
+    box.classList.add('hidden');
+    list.innerHTML = '';
+    return;
+  }
+  box.classList.remove('hidden');
+  list.innerHTML = appState.unknownSkus
+    .map((u) => `<li>${escapeHtml(u.skuCode)}（CSV合算入荷数: ${u.incomingQty.toLocaleString()}）</li>`)
+    .join('');
+}
+
+function renderSimulationTable() {
+  const tbody = document.getElementById('simulationTableBody');
+  const rows = appState.simRows;
+
+  if (rows.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="13" class="empty-cell">配分対象の有効SKUがありません。</td></tr>';
+    document.getElementById('simSummaryMetrics').textContent = '対象SKU: 0件';
+    updateCommitLockState();
+    return;
+  }
+
+  tbody.innerHTML = rows
+    .map((r, idx) => {
+      const m = r.master;
+      const sum = getRowAllocatedSum(r);
+      const unalloc = r.incoming_qty - sum;
+      const isValid = isRowValid(r);
+
+      const remainDisplay = m.is_over_delivered
+        ? `0 <span class="badge badge-warn">過剰納品(マイナス残: ${m.wholesale_remain_raw})</span>`
+        : m.wholesale_remain.toLocaleString();
+
+      const reserveFlag = m.cum_reserve > 0
+        ? `<span class="badge badge-ok">済(${m.cum_reserve})</span>`
+        : `<span class="badge badge-muted">未(0)</span>`;
+
+      const checkBadge = isValid
+        ? `<span class="badge badge-ok">OK</span>`
+        : `<span class="badge badge-danger">NG(超過)</span>`;
+
       return `
-        <tr>
-          <td><strong>${escapeHtml(it.sku_code)}</strong>${it.is_minus_remain ? '<span class="badge-minus">過剰納品</span>' : ''}</td>
-          <td>${escapeHtml(it.name)}</td>
-          <td>${it.incoming_qty}</td>
-          <td><input class="adj-input" type="number" min="0" data-idx="${idx}" data-field="reserve_qty" value="${it.reserve_qty}" /></td>
-          <td><input class="adj-input" type="number" min="0" data-idx="${idx}" data-field="wholesale_first_qty" value="${it.wholesale_first_qty}" /></td>
-          <td><input class="adj-input" type="number" min="0" data-idx="${idx}" data-field="event_qty" value="${it.event_qty}" /></td>
-          <td><input class="adj-input" type="number" min="0" data-idx="${idx}" data-field="web_qty" value="${it.web_qty}" /></td>
-          <td><input class="adj-input" type="number" min="0" data-idx="${idx}" data-field="consignment_qty" value="${it.consignment_qty}" /></td>
-          <td><input class="adj-input" type="number" min="0" data-idx="${idx}" data-field="wholesale_second_qty" value="${it.wholesale_second_qty}" /></td>
-          <td>${sum} / ${valid ? 'OK' : 'NG'}</td>
+        <tr data-row-index="${idx}" class="${isValid ? '' : 'row-invalid'}">
+          <td class="sku-code">${escapeHtml(r.sku_code)}</td>
+          <td>${escapeHtml(m.name1 || m.name2)}</td>
+          <td class="num"><strong>${r.incoming_qty.toLocaleString()}</strong></td>
+          <td class="center">${reserveFlag}</td>
+          <td class="num">${remainDisplay}</td>
+          <td class="num">${renderQtyInput(idx, 'reserve_qty', r.reserve_qty)}</td>
+          <td class="num">${renderQtyInput(idx, 'wholesale_first_qty', r.wholesale_first_qty)}</td>
+          <td class="num">${renderQtyInput(idx, 'event_qty', r.event_qty)}</td>
+          <td class="num">${renderQtyInput(idx, 'web_qty', r.web_qty)}</td>
+          <td class="num">${renderQtyInput(idx, 'consignment_qty', r.consignment_qty)}</td>
+          <td class="num">${renderQtyInput(idx, 'wholesale_second_qty', r.wholesale_second_qty)}</td>
+          <td class="num row-sum-cell">${sum.toLocaleString()} / ${unalloc.toLocaleString()}</td>
+          <td class="center row-check-cell">${checkBadge}</td>
         </tr>
       `;
-    }).join('');
+    })
+    .join('');
 
-    els.simTbody.querySelectorAll('.adj-input').forEach(inp => {
-      inp.addEventListener('change', e => {
-        const idx = Number(e.target.dataset.idx);
-        const field = e.target.dataset.field;
-        state.simItems[idx][field] = Math.max(0, Math.floor(Number(e.target.value) || 0));
-        renderSimulation();
-      });
+  // 手動微調整のリアルタイム反映
+  tbody.querySelectorAll('.qty-input').forEach((input) => {
+    input.addEventListener('input', (e) => {
+      const idx = Number(e.target.dataset.idx);
+      const field = e.target.dataset.field;
+      const val = Math.max(0, Math.floor(Number(e.target.value) || 0));
+      appState.simRows[idx][field] = val;
+
+      // 行表示のみ高速更新
+      const tr = tbody.querySelector(`tr[data-row-index="${idx}"]`);
+      const r = appState.simRows[idx];
+      const sum = getRowAllocatedSum(r);
+      const unalloc = r.incoming_qty - sum;
+      const valid = isRowValid(r);
+
+      tr.classList.toggle('row-invalid', !valid);
+      tr.querySelector('.row-sum-cell').textContent = `${sum.toLocaleString()} / ${unalloc.toLocaleString()}`;
+      tr.querySelector('.row-check-cell').innerHTML = valid
+        ? '<span class="badge badge-ok">OK</span>'
+        : '<span class="badge badge-danger">NG(超過)</span>';
+
+      updateSimulationMetricsAndLock();
+    });
+  });
+
+  updateSimulationMetricsAndLock();
+}
+
+function renderQtyInput(idx, field, val) {
+  return `<input type="number" min="0" step="1" class="qty-input" data-idx="${idx}" data-field="${field}" value="${val}" />`;
+}
+
+function getRowAllocatedSum(r) {
+  return (
+    Number(r.reserve_qty) +
+    Number(r.wholesale_first_qty) +
+    Number(r.event_qty) +
+    Number(r.web_qty) +
+    Number(r.consignment_qty) +
+    Number(r.wholesale_second_qty)
+  );
+}
+
+function isRowValid(r) {
+  const fields = [
+    r.reserve_qty,
+    r.wholesale_first_qty,
+    r.event_qty,
+    r.web_qty,
+    r.consignment_qty,
+    r.wholesale_second_qty,
+  ];
+  if (fields.some((v) => !Number.isInteger(v) || v < 0)) return false;
+  return getRowAllocatedSum(r) <= r.incoming_qty;
+}
+
+function updateSimulationMetricsAndLock() {
+  const rows = appState.simRows;
+  let totIn = 0, totRes = 0, totW1 = 0, totEv = 0, totWeb = 0, totCon = 0, totW2 = 0, invalidCount = 0;
+
+  for (const r of rows) {
+    totIn += r.incoming_qty;
+    totRes += r.reserve_qty;
+    totW1 += r.wholesale_first_qty;
+    totEv += r.event_qty;
+    totWeb += r.web_qty;
+    totCon += r.consignment_qty;
+    totW2 += r.wholesale_second_qty;
+    if (!isRowValid(r)) invalidCount++;
+  }
+
+  document.getElementById('simSummaryMetrics').innerHTML =
+    `対象SKU: <strong>${rows.length}</strong> ／ 入荷計: <strong>${totIn.toLocaleString()}</strong> ／ ` +
+    `予備: <strong>${totRes}</strong> ／ 卸前半: <strong>${totW1}</strong> ／ ` +
+    `催事: <strong>${totEv}</strong> ／ WEB: <strong>${totWeb}</strong> ／ ` +
+    `委託: <strong>${totCon}</strong> ／ 卸後半: <strong>${totW2}</strong>` +
+    (invalidCount > 0 ? ` ／ <span style="color:#dc2626;font-weight:700;">不変条件NG: ${invalidCount}件</span>` : '');
+
+  updateCommitLockState(invalidCount);
+}
+
+function updateCommitLockState(invalidCountArg) {
+  const btnCommit = document.getElementById('btnCommitAllocation');
+  const btnExport = document.getElementById('btnExportCsv');
+  const lockBox = document.getElementById('simLockReason');
+
+  const rows = appState.simRows;
+  const targetMonth = document.getElementById('simTargetMonth').value;
+  const invalidCount =
+    typeof invalidCountArg === 'number'
+      ? invalidCountArg
+      : rows.filter((r) => !isRowValid(r)).length;
+
+  btnExport.disabled = rows.length === 0;
+
+  const reasons = [];
+  if (rows.length === 0) reasons.push('有効な配分対象SKUがありません。');
+  if (!/^\d{4}-\d{2}$/.test(targetMonth)) reasons.push('対象月（YYYY-MM）を選択してください。');
+  if (appState.unknownSkus.length > 0) reasons.push(`既存シート未登録の商品コードが ${appState.unknownSkus.length} 件あります。`);
+  if (invalidCount > 0) reasons.push(`配分計が入荷数を超過している行が ${invalidCount} 件あります。`);
+  if (appState.isCommittedCurrentBatch) reasons.push('この配分データは既に確定保存済みです（再実行する場合はCSVを再取込してください）。');
+
+  if (reasons.length > 0 && (rows.length > 0 || appState.unknownSkus.length > 0)) {
+    lockBox.textContent = '確定ボタンロック理由：' + reasons.join(' / ');
+    lockBox.classList.remove('hidden');
+  } else {
+    lockBox.classList.add('hidden');
+  }
+
+  btnCommit.disabled = reasons.length > 0;
+}
+
+/* ==================== 確定保存 (GAS POST) ==================== */
+
+async function handleCommitClick() {
+  const targetMonth = document.getElementById('simTargetMonth').value;
+  const rows = appState.simRows;
+
+  // 最終不変条件アサーション
+  for (const r of rows) {
+    if (!isRowValid(r)) {
+      alert(`不変条件エラー（SKU: ${r.sku_code}）：配分合計が入荷数を超えています。`);
+      return;
+    }
+  }
+  if (appState.unknownSkus.length > 0) {
+    alert('未登録の商品コードが存在するため確定できません。');
+    return;
+  }
+
+  if (!confirm(`対象月 ${targetMonth}（${rows.length} SKU / batch_id: ${appState.currentBatchId}）をスプレッドシートへ確定保存しますか？`)) {
+    return;
+  }
+
+  const btn = document.getElementById('btnCommitAllocation');
+  btn.disabled = true;
+  btn.textContent = '保存中...';
+
+  try {
+    const payloadRows = rows.map((r) => ({
+      sku_code: r.sku_code,
+      incoming_qty: r.incoming_qty,
+      reserve_qty: r.reserve_qty,
+      wholesale_first_qty: r.wholesale_first_qty,
+      event_qty: r.event_qty,
+      web_qty: r.web_qty,
+      consignment_qty: r.consignment_qty,
+      wholesale_second_qty: r.wholesale_second_qty,
+    }));
+
+    const res = await callGasApi('commitAllocation', {
+      batch_id: appState.currentBatchId,
+      target_month: targetMonth,
+      rows: payloadRows,
     });
 
-    const allValid = state.simItems.length > 0 && state.simItems.every(it => {
-      const sum = it.reserve_qty + it.wholesale_first_qty + it.event_qty + it.web_qty + it.consignment_qty + it.wholesale_second_qty;
-      return sum <= it.incoming_qty;
-    });
+    appState.isCommittedCurrentBatch = true;
+    showGlobalAlert(
+      `配分を確定保存しました（batch_id: ${res.batch_id} / ${res.inserted_rows}件 / ${res.executed_at}）。`,
+      'success'
+    );
 
-    state.invariantOk = state.unknownSkus.length === 0 && allValid;
-    els.invariantStatus.textContent = state.invariantOk
-      ? `不変条件OK（${state.simItems.length} SKU）`
-      : '不変条件NG または 未登録SKUあり';
-    els.invariantStatus.className = `invariant-badge ${state.invariantOk ? 'ok' : 'err'}`;
-
-    els.commitBtn.disabled = !state.invariantOk;
-    els.exportCsvBtn.disabled = state.simItems.length === 0;
+    // 最新データ再読込（予備累計や履歴を即時反映）
+    await loadInitialData();
+  } catch (err) {
+    showGlobalAlert(`確定保存エラー: ${err.message}`, 'danger');
+  } finally {
+    btn.textContent = '配分を確定して保存';
+    updateCommitLockState();
   }
+}
 
-  async function commitAllocation() {
-    if (!state.invariantOk) return;
-    const targetMonth = els.targetMonthInput.value;
-    if (!targetMonth) {
-      showBanner('対象月を選択してください。', 'err');
-      return;
-    }
-    const batchId = `BATCH-${targetMonth.replace('-', '')}-${Date.now()}`;
-    try {
-      els.commitBtn.disabled = true;
-      showBanner('配分を確定して保存中...', 'info');
-      const res = await postGas('commitAllocation', {
-        batch_id: batchId,
-        target_month: targetMonth,
-        items: state.simItems
+/* ==================== アラジン戻し用CSV出力 ==================== */
+
+function handleExportReturnCsv() {
+  const targetMonth = document.getElementById('simTargetMonth').value || '';
+  const encodingType = document.getElementById('exportEncoding').value;
+  const rows = appState.simRows;
+  if (rows.length === 0) return;
+
+  const lines = [['対象月', '商品コード', '部門', '配分数', '予備確保数']];
+
+  for (const r of rows) {
+    const depts = [
+      { name: '卸受注(前半)', qty: r.wholesale_first_qty },
+      { name: '自社催事', qty: r.event_qty },
+      { name: '自社WEB', qty: r.web_qty },
+      { name: '卸委託', qty: r.consignment_qty },
+      { name: '卸受注(後半)', qty: r.wholesale_second_qty },
+    ].filter((d) => d.qty > 0);
+
+    if (depts.length > 0) {
+      depts.forEach((d, idx) => {
+        // 予備確保数は最初の部門行にのみ出力し、合算時の重複計上を防止
+        const resQty = idx === 0 ? r.reserve_qty : 0;
+        lines.push([targetMonth, r.sku_code, d.name, String(d.qty), String(resQty)]);
       });
-      showBanner(`確定完了：${res.batch_id}（${res.inserted_count}件）`, 'ok');
-      await loadInitialData();
-    } catch (err) {
-      showBanner(`確定失敗：${err.message}`, 'err');
-      els.commitBtn.disabled = false;
+    } else if (r.reserve_qty > 0) {
+      lines.push([targetMonth, r.sku_code, '予備確保', '0', String(r.reserve_qty)]);
     }
   }
 
-  function renderBatches() {
-    if (!state.initialData) return;
-    const batches = state.initialData.batches || [];
-    els.batchTbody.innerHTML = batches.map(b => `
-      <tr>
-        <td>${escapeHtml(b.batch_id)}</td>
-        <td>${escapeHtml(b.target_month)}</td>
-        <td>${escapeHtml(b.executed_at)}</td>
-        <td>${b.sku_count}</td>
-        <td>${b.total_allocated}</td>
-        <td>${b.total_reserve}</td>
-      </tr>
-    `).join('');
-  }
+  const csvString = lines
+    .map((cols) => cols.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(','))
+    .join('\r\n');
 
-  async function rollbackLatestBatch() {
-    const batches = (state.initialData && state.initialData.batches) || [];
-    if (batches.length === 0) {
-      showBanner('取消可能なバッチがありません。', 'err');
+  const fileName = `aladdin_allocation_${targetMonth || 'export'}.csv`;
+
+  if (encodingType === 'sjis') {
+    if (window.Encoding && typeof window.Encoding.convert === 'function') {
+      const unicodeArray = window.Encoding.stringToCode(csvString);
+      const sjisArray = window.Encoding.convert(unicodeArray, { to: 'SJIS', from: 'UNICODE' });
+      const blob = new Blob([new Uint8Array(sjisArray)], { type: 'text/csv;charset=shift_jis' });
+      triggerDownload(blob, fileName);
       return;
     }
-    const latest = batches[0];
-    if (!confirm(`直近バッチ「${latest.batch_id}」（${latest.target_month} / ${latest.sku_count} SKU）を削除しますか？`)) {
-      return;
-    }
-    try {
-      showBanner('ロールバック実行中...', 'info');
-      const res = await postGas('rollbackLatestBatch', { batch_id: latest.batch_id });
-      showBanner(`取消完了：${res.deleted_batch_id}（${res.removed_rows}行削除）`, 'ok');
-      await loadInitialData();
-    } catch (err) {
-      showBanner(`ロールバック失敗：${err.message}`, 'err');
-    }
+    alert('Shift_JIS変換ライブラリが未読込（オフライン等）のため、UTF-8(BOM付き)で出力します。');
   }
 
-  function exportResultCsv() {
-    const targetMonth = els.targetMonthInput.value || '';
-    const lines = ['対象月,商品コード,部門,配分数,予備確保数'];
-    for (const it of state.simItems) {
-      const rows = [
-        ['卸前半', it.wholesale_first_qty],
-        ['自社催事', it.event_qty],
-        ['自社WEB', it.web_qty],
-        ['卸委託', it.consignment_qty],
-        ['卸後半', it.wholesale_second_qty]
-      ];
-      for (const [dept, qty] of rows) {
-        if (qty > 0 || it.reserve_qty > 0) {
-          lines.push([targetMonth, it.sku_code, dept, qty, it.reserve_qty].join(','));
-        }
-      }
-    }
-    const content = lines.join('\r\n');
-    const enc = els.exportEncodingSelect.value;
+  const bom = new Uint8Array([0xef, 0xbb, 0xbf]);
+  const blob = new Blob([bom, csvString], { type: 'text/csv;charset=utf-8' });
+  triggerDownload(blob, fileName);
+}
 
-    let blob;
-    if (enc === 'sjis') {
-      blob = new Blob(['\uFEFF' + content], { type: 'text/csv;charset=utf-8;' });
-      showBanner('Shift_JIS選択時は環境互換のためBOM付きUTF-8で出力しました。', 'info');
-    } else {
-      blob = new Blob(['\uFEFF' + content], { type: 'text/csv;charset=utf-8;' });
-    }
+function triggerDownload(blob, fileName) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
 
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `allocation_${targetMonth || 'export'}.csv`;
-    a.click();
-    URL.revokeObjectURL(a.href);
+/* ==================== TAB 3: 配分履歴・ロールバック ==================== */
+
+function initHistoryControls() {
+  document.getElementById('btnRollbackLatest').addEventListener('click', handleRollbackClick);
+}
+
+function renderHistoryTable() {
+  const tbody = document.getElementById('historyTableBody');
+  const btnRollback = document.getElementById('btnRollbackLatest');
+  const batches = appState.batches;
+
+  btnRollback.disabled = batches.length === 0;
+
+  if (batches.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="12" class="empty-cell">確定済みの配分履歴はありません。</td></tr>';
+    return;
   }
 
-  function escapeHtml(str) {
-    return String(str || '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
-  }
+  tbody.innerHTML = batches
+    .map((b, idx) => {
+      const latestBadge = idx === 0 ? ' <span class="badge badge-warn">最新</span>' : '';
+      return `
+        <tr>
+          <td class="sku-code">${escapeHtml(b.batch_id)}${latestBadge}</td>
+          <td>${escapeHtml(b.target_month)}</td>
+          <td>${escapeHtml(b.executed_at)}</td>
+          <td class="num">${b.sku_count.toLocaleString()}</td>
+          <td class="num">${b.total_incoming.toLocaleString()}</td>
+          <td class="num">${b.total_reserve.toLocaleString()}</td>
+          <td class="num">${b.total_wholesale_first.toLocaleString()}</td>
+          <td class="num">${b.total_event.toLocaleString()}</td>
+          <td class="num">${b.total_web.toLocaleString()}</td>
+          <td class="num">${b.total_consignment.toLocaleString()}</td>
+          <td class="num">${b.total_wholesale_second.toLocaleString()}</td>
+          <td class="num"><strong>${b.total_allocated.toLocaleString()}</strong></td>
+        </tr>
+      `;
+    })
+    .join('');
+}
 
-  init();
-})();
+async function handleRollbackClick() {
+  if (appState.batches.length === 0) return;
+  const latest = appState.batches[0];
+
+  const msg =
+    `直近バッチを取り消して「配分履歴」から一括削除しますか？\n\n` +
+    `batch_id: ${latest.batch_id}\n` +
+    `対象月: ${latest.target_month}\n` +
+    `実行日時: ${latest.executed_at}\n` +
+    `削除行数: ${latest.sku_count}行`;
+
+  if (!confirm(msg)) return;
+
+  const btn = document.getElementById('btnRollbackLatest');
+  btn.disabled = true;
+  btn.textContent = 'ロールバック中...';
+
+  try {
+    const res = await callGasApi('rollbackLatestBatch', { batch_id: latest.batch_id });
+    showGlobalAlert(
+      `ロールバック完了：batch_id「${res.deleted_batch_id}」（${res.deleted_rows}行）を削除しました。`,
+      'success'
+    );
+    await loadInitialData();
+  } catch (err) {
+    showGlobalAlert(`ロールバックエラー: ${err.message}`, 'danger');
+  } finally {
+    btn.textContent = '直近バッチの取消（ロールバック）';
+  }
+}
+
+/* ==================== 共通UIヘルパー ==================== */
+
+function showGlobalAlert(message, type = 'info') {
+  const el = document.getElementById('globalAlert');
+  el.className = `alert alert-${type}`;
+  el.textContent = message;
+  el.classList.remove('hidden');
+}
+
+function clearGlobalAlert() {
+  const el = document.getElementById('globalAlert');
+  el.classList.add('hidden');
+  el.textContent = '';
+}
+
+function escapeHtml(str) {
+  return String(str === null || str === undefined ? '' : str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
